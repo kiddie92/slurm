@@ -21,7 +21,7 @@ GresTypes=gpu
 
 ## 第二步 每个团队独立的普通 Job QoS
 
-为每个团队建立一个 Slurm account，并将所有授权 GPU partition 上该团队的普通作业映射到同一个普通 Job QoS。以 A、B 两个团队各 8 张卡为例。启用 GPU TRES 并等 `sacctmgr show tres` 出现 `gres/gpu`，再录入额度。运行下列示例前，先创建团队账户和成员关联。
+沿用现有的团队 Slurm account 和共享提交队列。普通作业即使通过不同的授权 GPU partition 分配，也映射到该团队同一个普通 Job QoS。以 A、B 两个团队各 8 张卡为例。启用 GPU TRES 并等 `sacctmgr show tres` 出现 `gres/gpu`，再录入额度。运行下列示例前，先确认已有团队账户和成员关联。
 
 ```ini
 AccountingStorageType=accounting_storage/slurmdbd

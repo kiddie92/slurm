@@ -20,8 +20,8 @@ GPU SHAPE PLACEMENT ON SLURM 24.11.7
 This fork branch prototypes compact placement for one- and four-GPU jobs
 on a shared pool of eight-GPU nodes. It preserves openings for larger jobs
 and, with native QoS preemption, keeps nodes fully reclaimable for eligible
-normal jobs. The design starts from a shared FIFO queue and adds team quotas
-and opt-in Spot in stages.
+normal jobs. All teams submit to a shared queue, with one Slurm account per
+team. The design adds account-level normal quotas and opt-in Spot in stages.
 
 * `调度设计与策略决策 <doc/gpu-shape-pack/design.md>`_
 * `目标策略：高利用率与团队排队时间 <doc/gpu-shape-pack/fair-scheduling.md>`_
