@@ -4155,10 +4155,13 @@ Experimental node placement policy for identical eight-GPU nodes, with
 or four whole GPUs, prefer placements that preserve whole eight-GPU nodes and
 then four-GPU openings. Configured node weights still take precedence. Use
 \-\-gpus, \-\-gpus-per-node, or \-\-gres with an exact single-node request.
+With \fBPreemptType=preempt/qos\fR, the score also preserves nodes on which all
+currently allocated GPUs belong to eligible cancelable or requeueable jobs.
+The score only uses GPU counts. Slurm independently tests full job feasibility
+before allocating resources or preempting jobs.
 Disabled by default. Shared GPU resources, enforced GRES binding, reservations,
 and gang scheduling retain the existing placement behavior. Enable only in a
-pool of interchangeable physical GPUs. The scores use device counts and do not
-model NVLink groups or distinguish preemptible from protected GPU usage.
+pool of interchangeable physical GPUs. The score does not model NVLink groups.
 .IP
 
 .TP

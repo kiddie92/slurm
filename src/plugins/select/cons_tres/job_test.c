@@ -818,19 +818,16 @@ static bool _is_preemptable(job_record_t *job_ptr, list_t *preemptee_candidates)
 	return false;
 }
 
-static unsigned int _shape_pack_gpu_request(topology_eval_t *eval)
+static unsigned int _shape_pack_gpu_request(job_record_t *job)
 {
-	job_record_t *job = eval->job_ptr;
 	job_details_t *details = job->details;
 	gres_state_t *state;
 	gres_job_state_t *gpu;
 	uint64_t count;
 
-	if (eval->min_nodes != 1 || eval->max_nodes != 1 ||
-	    eval->req_nodes != 1 || details->req_node_bitmap ||
+	if (details->req_node_bitmap ||
 	    details->contiguous || details->whole_node || job->resv_id ||
-	    eval->enforce_binding || (job->bit_flags & SPREAD_JOB) ||
-	    (eval->cr_type & CR_LLN) ||
+	    (job->bit_flags & (SPREAD_JOB | GRES_ENFORCE_BIND)) ||
 	    (job->part_ptr && (job->part_ptr->flags & PART_FLAG_LLN)) ||
 	    !job->gres_list_req || list_count(job->gres_list_req) != 1)
 		return 0;
@@ -849,31 +846,77 @@ static unsigned int _shape_pack_gpu_request(topology_eval_t *eval)
 	return (count == 1 || count == 4) ? count : 0;
 }
 
+/* Count GPUs held by the native QoS preemption candidates for this job. */
+static uint8_t *_shape_pack_reclaimable_gpus(list_t *preemptees,
+					    bitstr_t *candidate_nodes)
+{
+	uint8_t *counts = xcalloc(bit_size(candidate_nodes), sizeof(*counts));
+	uint32_t gpu_id = gres_get_gpu_plugin_id();
+	list_itr_t *jobs = list_iterator_create(preemptees);
+	job_record_t *job;
+
+	while ((job = list_next(jobs))) {
+		list_itr_t *resources;
+		gres_state_t *state;
+		uint16_t mode = slurm_job_preempt_mode(job);
+
+		if ((mode != PREEMPT_MODE_CANCEL && mode != PREEMPT_MODE_REQUEUE) ||
+		    job->het_job_id || !job->gres_list_alloc ||
+		    !job->job_resrcs || !job->job_resrcs->node_bitmap)
+			continue;
+
+		resources = list_iterator_create(job->gres_list_alloc);
+		while ((state = list_next(resources))) {
+			gres_job_state_t *gpu = state->gres_data;
+			unsigned int offset = 0;
+
+			if (state->plugin_id != gpu_id || !gpu->gres_cnt_node_alloc)
+				continue;
+			for (int n = 0;
+			     offset < gpu->node_cnt &&
+			     next_node_bitmap(job->job_resrcs->node_bitmap, &n);
+			     offset++) {
+				uint64_t count = gpu->gres_cnt_node_alloc[offset];
+
+				if (n < bit_size(candidate_nodes) &&
+				    bit_test(candidate_nodes, n))
+					counts[n] = MIN(9, counts[n] + MIN(9, count));
+			}
+		}
+		list_iterator_destroy(resources);
+	}
+	list_iterator_destroy(jobs);
+	return counts;
+}
+
 /* Replace only the GRES tie-break byte, keeping configured node weights. */
 static uint8_t _shape_pack_score(unsigned int free, unsigned int count,
-				 uint64_t weight)
+				 bool preserve_full_node, uint64_t weight)
 {
 	unsigned int remaining = free - count;
 	unsigned int lost_four = free / 4 - remaining / 4;
 	unsigned int near_gpus = UINT8_MAX - (weight & UINT8_MAX);
 
-	return (free == 8) * 128 + lost_four * 64 + remaining * 8 +
+	return preserve_full_node * 128 + lost_four * 64 + remaining * 8 +
 		(7 - MIN(near_gpus, 7));
 }
 
 static int _eval_nodes_gpu_shape_pack(topology_eval_t *eval,
-				     node_use_record_t *node_usage)
+				     node_use_record_t *node_usage,
+				     const uint8_t *reclaimable_gpus)
 {
 	struct weight_change {
 		node_record_t *node;
 		uint64_t old;
 		uint8_t score;
 	} *changes;
-	unsigned int count = _shape_pack_gpu_request(eval);
+	unsigned int count = _shape_pack_gpu_request(eval->job_ptr);
 	uint32_t gpu_id = gres_get_gpu_plugin_id(), type_id = NO_VAL;
 	int nr = 0, rc;
 
-	if (!count || bit_set_count(eval->node_map) < 2)
+	if (!count || eval->min_nodes != 1 || eval->max_nodes != 1 ||
+	    eval->req_nodes != 1 || (eval->cr_type & CR_LLN) ||
+	    bit_set_count(eval->node_map) < 2)
 		return topology_g_eval_nodes(eval);
 
 	changes = xcalloc(bit_set_count(eval->node_map), sizeof(*changes));
@@ -884,6 +927,7 @@ static int _eval_nodes_gpu_shape_pack(topology_eval_t *eval,
 		gres_node_state_t *gpu;
 		uint32_t node_type;
 		unsigned int free;
+		bool preserve_full_node;
 
 		/* Nodes rejected for this job do not participate in the score. */
 		if (eval->avail_res_array[n]->avail_gpus < count)
@@ -905,10 +949,14 @@ static int _eval_nodes_gpu_shape_pack(topology_eval_t *eval,
 		free = 8 - gpu->gres_cnt_alloc;
 		if (free < count)
 			goto fallback;
+		preserve_full_node = (free == 8) ||
+			(reclaimable_gpus &&
+			 (reclaimable_gpus[n] == gpu->gres_cnt_alloc));
 
 		changes[nr++] = (struct weight_change) {
 			.node = node, .old = node->sched_weight,
-			.score = _shape_pack_score(free, count, node->sched_weight),
+			.score = _shape_pack_score(free, count, preserve_full_node,
+						   node->sched_weight),
 		};
 	}
 	if (nr < 2)
@@ -963,6 +1011,7 @@ static avail_res_t **_select_nodes(job_record_t *job_ptr, uint32_t min_nodes,
 				   bool prefer_alloc_nodes,
 				   gres_mc_data_t *tres_mc_ptr,
 				   resv_exc_t *resv_exc_ptr,
+				   const uint8_t *reclaimable_gpus,
 				   int *select_rc)
 {
 	int i, rc;
@@ -1030,7 +1079,8 @@ static avail_res_t **_select_nodes(job_record_t *job_ptr, uint32_t min_nodes,
 
 	if (gpu_shape_pack && !test_only && !will_run && !gang_mode &&
 	    node_usage == select_node_usage)
-		rc = _eval_nodes_gpu_shape_pack(&topo_eval, node_usage);
+		rc = _eval_nodes_gpu_shape_pack(&topo_eval, node_usage,
+					       reclaimable_gpus);
 	else
 		rc = topology_g_eval_nodes(&topo_eval);
 	if (rc != SLURM_SUCCESS)
@@ -1277,7 +1327,7 @@ static int _job_test(job_record_t *job_ptr, bitstr_t *node_bitmap,
 		     node_use_record_t *node_usage, list_t *license_list,
 		     resv_exc_t *resv_exc_ptr, bool prefer_alloc_nodes,
 		     bool use_extra_row, bool preempt_mode,
-		     list_t *qos_preemptees)
+		     list_t *qos_preemptees, const uint8_t *reclaimable_gpus)
 {
 	int error_code = SLURM_SUCCESS, select_rc = SLURM_SUCCESS;
 	bitstr_t *orig_node_map, **part_core_map = NULL;
@@ -1432,7 +1482,7 @@ try_next_nodes_cnt:
 					node_usage, cr_type, test_only,
 					will_run, part_core_map,
 					prefer_alloc_nodes, tres_mc_ptr,
-					resv_exc_ptr, &select_rc);
+					resv_exc_ptr, reclaimable_gpus, &select_rc);
 	if ((!avail_res_array || !job_ptr->best_switch) && next_job_size) {
 		log_flag(SELECT_TYPE, "test 0 fail: try again");
 		bit_copybits(node_bitmap, orig_node_map);
@@ -1550,7 +1600,7 @@ skip_test0:
 					node_usage, cr_type, test_only,
 					will_run, part_core_map,
 					prefer_alloc_nodes, tres_mc_ptr,
-					resv_exc_ptr, &select_rc);
+					resv_exc_ptr, reclaimable_gpus, &select_rc);
 	if (avail_res_array && job_ptr->best_switch) {
 		/* job fits! We're done. */
 		log_flag(SELECT_TYPE, "test 1 pass - idle resources found");
@@ -1641,7 +1691,7 @@ skip_test0:
 					node_usage, cr_type, test_only,
 					will_run, part_core_map,
 					prefer_alloc_nodes, tres_mc_ptr,
-					resv_exc_ptr, &select_rc);
+					resv_exc_ptr, reclaimable_gpus, &select_rc);
 	if (!avail_res_array) {
 		/*
 		 * job needs resources that are currently in use by
@@ -1688,7 +1738,7 @@ skip_test0:
 					node_usage, cr_type, test_only,
 					will_run, part_core_map,
 					prefer_alloc_nodes, tres_mc_ptr,
-					resv_exc_ptr, &select_rc);
+					resv_exc_ptr, reclaimable_gpus, &select_rc);
 	if (avail_res_array) {
 		/*
 		 * To the extent possible, remove from consideration resources
@@ -1723,7 +1773,7 @@ skip_test0:
 				node_bitmap_tmp, free_cores_tmp, node_usage,
 				cr_type, test_only, will_run, part_core_map,
 				prefer_alloc_nodes, tres_mc_ptr,
-				resv_exc_ptr, &select_rc);
+				resv_exc_ptr, reclaimable_gpus, &select_rc);
 			if (!avail_res_array_tmp) {
 				free_core_array(&free_cores_tmp2);
 				FREE_NULL_BITMAP(node_bitmap_tmp2);
@@ -1772,7 +1822,7 @@ skip_test0:
 						test_only, will_run,
 						part_core_map,
 						prefer_alloc_nodes,
-						tres_mc_ptr, resv_exc_ptr,
+						tres_mc_ptr, resv_exc_ptr, reclaimable_gpus,
 						&select_rc);
 		if (avail_res_array)
 			log_flag(SELECT_TYPE, "test 4 pass - first row found");
@@ -1831,7 +1881,7 @@ skip_test0:
 						test_only, will_run,
 						part_core_map,
 						prefer_alloc_nodes,
-						tres_mc_ptr, resv_exc_ptr,
+						tres_mc_ptr, resv_exc_ptr, reclaimable_gpus,
 						&select_rc);
 		if (avail_res_array) {
 			log_flag(SELECT_TYPE, "test 4 pass - row %i",
@@ -1855,7 +1905,7 @@ skip_test0:
 						test_only, will_run,
 						part_core_map,
 						prefer_alloc_nodes,
-						tres_mc_ptr, resv_exc_ptr,
+						tres_mc_ptr, resv_exc_ptr, reclaimable_gpus,
 						&select_rc);
 	}
 
@@ -2302,7 +2352,7 @@ static int _test_only(job_record_t *job_ptr, bitstr_t *node_bitmap,
 	rc = _job_test(job_ptr, node_bitmap, min_nodes, max_nodes, req_nodes,
 		       SELECT_MODE_TEST_ONLY, tmp_cr_type, job_node_req,
 		       select_part_record, select_node_usage,
-		       cluster_license_list, NULL, false, false, false, NULL);
+		       cluster_license_list, NULL, false, false, false, NULL, NULL);
 	return rc;
 }
 
@@ -2563,7 +2613,7 @@ static int _future_run_test(job_record_t *job_ptr, bitstr_t *node_bitmap,
 			       req_nodes, SELECT_MODE_WILL_RUN, tmp_cr_type,
 			       job_node_req, future_part, future_usage,
 			       future_license_list, resv_exc_ptr, false,
-			       qos_preemptor, true, NULL);
+			       qos_preemptor, true, NULL, NULL);
 		if (rc == SLURM_SUCCESS) {
 			/*
 			 * Actual start time will actually be later than "now",
@@ -2660,7 +2710,7 @@ static int _future_run_test(job_record_t *job_ptr, bitstr_t *node_bitmap,
 			       job_node_req, future_part, future_usage,
 			       future_license_list, resv_exc_ptr,
 			       backfill_busy_nodes, qos_preemptor,
-			       true, NULL);
+			       true, NULL, NULL);
 		if (rc == SLURM_SUCCESS) {
 			if (last_job_ptr->end_time <= now) {
 				job_ptr->start_time =
@@ -2741,7 +2791,7 @@ static int _will_run_test(job_record_t *job_ptr, bitstr_t *node_bitmap,
 		       SELECT_MODE_WILL_RUN, tmp_cr_type, job_node_req,
 		       select_part_record, select_node_usage,
 		       cluster_license_list, resv_exc_ptr, false, false,
-		       false, NULL);
+		       false, NULL, NULL);
 	if (rc == SLURM_SUCCESS) {
 		job_ptr->start_time = now;
 		FREE_NULL_BITMAP(orig_map);
@@ -2824,15 +2874,22 @@ static int _run_now(job_record_t *job_ptr, bitstr_t *node_bitmap,
 	uint16_t mode = NO_VAL16;
 	uint16_t tmp_cr_type = _setup_cr_type(job_ptr);
 	bool preempt_mode = false;
+	uint8_t *reclaimable_gpus = NULL;
 
 	save_node_map = bit_copy(node_bitmap);
 top:	orig_node_map = bit_copy(save_node_map);
+	if (gpu_shape_pack && preempt_by_qos && !gang_mode &&
+	    preemptee_candidates && min_nodes == 1 && max_nodes == 1 &&
+	    req_nodes == 1 && _shape_pack_gpu_request(job_ptr))
+		reclaimable_gpus = _shape_pack_reclaimable_gpus(
+			preemptee_candidates, node_bitmap);
 
 	rc = _job_test(job_ptr, node_bitmap, min_nodes, max_nodes, req_nodes,
 		       SELECT_MODE_RUN_NOW, tmp_cr_type, job_node_req,
 		       select_part_record, select_node_usage,
 		       cluster_license_list, resv_exc_ptr, false, false,
-		       false, NULL);
+		       false, NULL, reclaimable_gpus);
+	xfree(reclaimable_gpus);
 
 	/* Don't try preempting for licenses if not enabled */
 	if ((rc == ESLURM_LICENSES_UNAVAILABLE) && !preempt_for_licenses)
@@ -2890,7 +2947,7 @@ top:	orig_node_map = bit_copy(save_node_map);
 				       tmp_cr_type, job_node_req,
 				       future_part, future_usage,
 				       future_license_list, resv_exc_ptr,
-				       false, false, preempt_mode, NULL);
+				       false, false, preempt_mode, NULL, NULL);
 
 			if (rc != SLURM_SUCCESS)
 				continue;
@@ -2907,7 +2964,7 @@ top:	orig_node_map = bit_copy(save_node_map);
 				       job_node_req, select_part_record,
 				       select_node_usage, cluster_license_list,
 				       resv_exc_ptr, false, true, preempt_mode,
-				       preemptees_to_suspend_by_qos);
+				       preemptees_to_suspend_by_qos, NULL);
 			FREE_NULL_LIST(preemptees_to_suspend_by_qos);
 
 			FREE_NULL_BITMAP(orig_node_map);
@@ -2960,7 +3017,7 @@ top:	orig_node_map = bit_copy(save_node_map);
 				       tmp_cr_type, job_node_req,
 				       future_part, future_usage,
 				       future_license_list, resv_exc_ptr,
-				       false, false, preempt_mode, NULL);
+				       false, false, preempt_mode, NULL, NULL);
 			tmp_job_ptr->details->usable_nodes = 0;
 			if (rc != SLURM_SUCCESS)
 				continue;

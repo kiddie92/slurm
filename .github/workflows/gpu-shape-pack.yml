@@ -16,13 +16,15 @@ jobs:
       - name: Install build and authentication dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libhwloc-dev libmunge-dev munge
+          sudo apt-get install -y -qq libhwloc-dev libmunge-dev munge \
+            mariadb-server libmariadb-dev-compat
           sudo systemctl start munge
+          sudo systemctl start mariadb
       - uses: actions/cache/restore@v4
         id: slurm-build-cache
         with:
           path: ${{ runner.temp }}/slurm
-          key: slurm-gpu-shape-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/**', 'slurm/**', 'configure', 'Makefile.in') }}
+          key: slurm-gpu-shape-mariadb-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/**', 'slurm/**', 'configure', 'Makefile.in') }}
       - name: Build Slurm with multiple slurmd support
         if: steps.slurm-build-cache.outputs.cache-hit != 'true'
         run: |
@@ -40,5 +42,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/slurm
           key: ${{ steps.slurm-build-cache.outputs.cache-primary-key }}
-      - name: Exercise real Slurm allocations with fake eight-GPU nodes
-        run: bash testsuite/src/gpu-shape-pack-smoke.sh "$RUNNER_TEMP/slurm"
+      - name: Exercise packing, team QoS and reclaim with fake GPUs
+        run: |
+          sudo mariadb <<'SQL'
+          CREATE DATABASE shape_pack_smoke;
+          CREATE USER 'shape_pack_smoke'@'localhost' IDENTIFIED BY 'ci-only';
+          GRANT ALL ON shape_pack_smoke.* TO 'shape_pack_smoke'@'localhost';
+          SQL
+          bash testsuite/src/gpu-shape-pack-smoke.sh "$RUNNER_TEMP/slurm" --qos
