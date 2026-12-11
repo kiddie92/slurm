@@ -4148,6 +4148,20 @@ See the \fBpartition_job_depth\fR option to limit depth by partition.
 .IP
 
 .TP
+\fBgpu_shape_pack\fR
+Experimental node placement policy for identical eight-GPU nodes, with
+\fBSchedulerType=sched/builtin\fR, \fBTopologyPlugin=topology/default\fR and
+\fBSelectType=select/cons_tres\fR. For immediate single-node allocations of one
+or four whole GPUs, prefer placements that preserve whole eight-GPU nodes and
+then four-GPU openings. Configured node weights still take precedence. Use
+\-\-gpus, \-\-gpus-per-node, or \-\-gres with an exact single-node request.
+Disabled by default. Shared GPU resources, enforced GRES binding, reservations,
+and gang scheduling retain the existing placement behavior. Enable only in a
+pool of interchangeable physical GPUs. The scores use device counts and do not
+model NVLink groups or distinguish preemptible from protected GPU usage.
+.IP
+
+.TP
 \fBdefer\fR
 Setting this option will avoid attempting to schedule each job
 individually at job submit time, but defer it until a later time when

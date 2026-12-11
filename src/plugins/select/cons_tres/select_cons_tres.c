@@ -87,6 +87,7 @@ list_t *cluster_license_list;
 
 /* init common global variables */
 bool     backfill_busy_nodes  = false;
+bool     gpu_shape_pack       = false;
 int      bf_window_scale      = 0;
 bool     gang_mode            = false;
 bool     preempt_by_part      = false;
@@ -267,7 +268,7 @@ extern int select_p_job_init(list_t *job_list)
  */
 extern int select_p_node_init(void)
 {
-	char *preempt_type, *tmp_ptr;
+	char *preempt_type, *tmp_ptr, *sched_params, *saveptr;
 	int i;
 	node_record_t *node_ptr;
 
@@ -319,6 +320,20 @@ extern int select_p_node_init(void)
 		backfill_busy_nodes = true;
 	else
 		backfill_busy_nodes = false;
+
+	gpu_shape_pack = false;
+	sched_params = xstrdup(slurm_conf.sched_params);
+	if (sched_params && !xstrcasecmp(slurm_conf.schedtype, "sched/builtin") &&
+	    !xstrcasecmp(slurm_conf.topology_plugin, "topology/default")) {
+		for (tmp_ptr = strtok_r(sched_params, ",", &saveptr); tmp_ptr;
+		     tmp_ptr = strtok_r(NULL, ",", &saveptr)) {
+			if (!xstrcasecmp(tmp_ptr, "gpu_shape_pack")) {
+				gpu_shape_pack = true;
+				break;
+			}
+		}
+	}
+	xfree(sched_params);
 
 	preempt_type = slurm_get_preempt_type();
 	preempt_by_part = false;

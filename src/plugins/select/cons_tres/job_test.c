@@ -818,6 +818,119 @@ static bool _is_preemptable(job_record_t *job_ptr, list_t *preemptee_candidates)
 	return false;
 }
 
+static unsigned int _shape_pack_gpu_request(topology_eval_t *eval)
+{
+	job_record_t *job = eval->job_ptr;
+	job_details_t *details = job->details;
+	gres_state_t *state;
+	gres_job_state_t *gpu;
+	uint64_t count;
+
+	if (eval->min_nodes != 1 || eval->max_nodes != 1 ||
+	    eval->req_nodes != 1 || details->req_node_bitmap ||
+	    details->contiguous || details->whole_node || job->resv_id ||
+	    eval->enforce_binding || (job->bit_flags & SPREAD_JOB) ||
+	    (eval->cr_type & CR_LLN) ||
+	    (job->part_ptr && (job->part_ptr->flags & PART_FLAG_LLN)) ||
+	    !job->gres_list_req || list_count(job->gres_list_req) != 1)
+		return 0;
+
+	state = list_peek(job->gres_list_req);
+	if (state->plugin_id != gres_get_gpu_plugin_id())
+		return 0;
+
+	gpu = state->gres_data;
+	if (gpu->gres_per_task || gpu->gres_per_socket ||
+	    (gpu->gres_per_node && gpu->gres_per_job &&
+	     gpu->gres_per_node != gpu->gres_per_job))
+		return 0;
+
+	count = gpu->gres_per_node ? gpu->gres_per_node : gpu->gres_per_job;
+	return (count == 1 || count == 4) ? count : 0;
+}
+
+/* Replace only the GRES tie-break byte, keeping configured node weights. */
+static uint8_t _shape_pack_score(unsigned int free, unsigned int count,
+				 uint64_t weight)
+{
+	unsigned int remaining = free - count;
+	unsigned int lost_four = free / 4 - remaining / 4;
+	unsigned int near_gpus = UINT8_MAX - (weight & UINT8_MAX);
+
+	return (free == 8) * 128 + lost_four * 64 + remaining * 8 +
+		(7 - MIN(near_gpus, 7));
+}
+
+static int _eval_nodes_gpu_shape_pack(topology_eval_t *eval,
+				     node_use_record_t *node_usage)
+{
+	struct weight_change {
+		node_record_t *node;
+		uint64_t old;
+		uint8_t score;
+	} *changes;
+	unsigned int count = _shape_pack_gpu_request(eval);
+	uint32_t gpu_id = gres_get_gpu_plugin_id(), type_id = NO_VAL;
+	int nr = 0, rc;
+
+	if (!count || bit_set_count(eval->node_map) < 2)
+		return topology_g_eval_nodes(eval);
+
+	changes = xcalloc(bit_set_count(eval->node_map), sizeof(*changes));
+	for (int n = 0; next_node_bitmap(eval->node_map, &n); n++) {
+		node_record_t *node = node_record_table_ptr[n];
+		list_t *gres = node_usage[n].gres_list ?: node->gres_list;
+		gres_state_t *state;
+		gres_node_state_t *gpu;
+		uint32_t node_type;
+		unsigned int free;
+
+		/* Nodes rejected for this job do not participate in the score. */
+		if (eval->avail_res_array[n]->avail_gpus < count)
+			continue;
+
+		state = gres ? list_find_first(gres, gres_find_id, &gpu_id) :
+			NULL;
+		if (!state)
+			goto fallback;
+		gpu = state->gres_data;
+		if (gpu->gres_cnt_config != 8 || gpu->gres_cnt_avail != 8 ||
+		    gpu->gres_cnt_alloc > 8 || gpu->no_consume || gpu->alt_gres ||
+		    gpu->type_cnt > 1 || node->gpu_spec_bitmap)
+			goto fallback;
+		node_type = gpu->type_cnt ? gpu->type_id[0] : 0;
+		if (nr && type_id != node_type)
+			goto fallback;
+		type_id = node_type;
+		free = 8 - gpu->gres_cnt_alloc;
+		if (free < count)
+			goto fallback;
+
+		changes[nr++] = (struct weight_change) {
+			.node = node, .old = node->sched_weight,
+			.score = _shape_pack_score(free, count, node->sched_weight),
+		};
+	}
+	if (nr < 2)
+		goto fallback;
+
+	for (int i = 0; i < nr; i++) {
+		struct weight_change *c = &changes[i];
+		c->node->sched_weight = (c->old & ~(uint64_t) UINT8_MAX) |
+			c->score;
+	}
+	rc = topology_g_eval_nodes(eval);
+	/* The evaluator mutates node_map. Restore even the nodes it dropped. */
+	for (int i = 0; i < nr; i++)
+		changes[i].node->sched_weight = changes[i].old;
+	xfree(changes);
+	return rc;
+
+fallback:
+	xfree(changes);
+	return topology_g_eval_nodes(eval);
+}
+
 /*
  * Select the best set of resources for the given job
  * IN: job_ptr      - pointer to the job requesting resources
@@ -915,7 +1028,11 @@ static avail_res_t **_select_nodes(job_record_t *job_ptr, uint32_t min_nodes,
 		topo_eval.min_nodes = MAX(topo_eval.min_nodes, i);
 	}
 
-	rc = topology_g_eval_nodes(&topo_eval);
+	if (gpu_shape_pack && !test_only && !will_run && !gang_mode &&
+	    node_usage == select_node_usage)
+		rc = _eval_nodes_gpu_shape_pack(&topo_eval, node_usage);
+	else
+		rc = topology_g_eval_nodes(&topo_eval);
 	if (rc != SLURM_SUCCESS)
 		goto fini;
 

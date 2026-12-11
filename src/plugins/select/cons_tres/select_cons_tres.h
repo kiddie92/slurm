@@ -70,6 +70,7 @@
 
 /* Global variables */
 extern bool     backfill_busy_nodes;
+extern bool     gpu_shape_pack;
 extern int      bf_window_scale;
 extern bool     gang_mode;
 extern bool     have_dragonfly;

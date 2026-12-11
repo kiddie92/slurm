@@ -1,0 +1,33 @@
+name: GPU shape placement prototype
+
+on:
+  push:
+    branches: [prototype/gpu-shape-pack-24.11]
+
+permissions:
+  contents: read
+
+jobs:
+  placement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and authentication dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libhwloc-dev libmunge-dev munge
+          sudo systemctl start munge
+      - name: Build Slurm with multiple slurmd support
+        run: |
+          ./configure --prefix="$RUNNER_TEMP/slurm" --enable-multiple-slurmd
+          make -s -j"$(nproc)" > "$RUNNER_TEMP/slurm-build.log" 2>&1 || {
+            tail -n 150 "$RUNNER_TEMP/slurm-build.log"
+            exit 1
+          }
+          make -s install > "$RUNNER_TEMP/slurm-install.log" 2>&1 || {
+            tail -n 100 "$RUNNER_TEMP/slurm-install.log"
+            exit 1
+          }
+      - name: Exercise real Slurm allocations with fake eight-GPU nodes
+        run: bash testsuite/src/gpu-shape-pack-smoke.sh "$RUNNER_TEMP/slurm"
