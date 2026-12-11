@@ -19,8 +19,10 @@ team_defaults=()
 cleanup() {
     local status=$?
     if (( status != 0 )); then
-        scontrol show nodes || true
-        squeue -l || true
+        if [[ -s "$test_dir/slurmctld.pid" ]]; then
+            scontrol show nodes || true
+            squeue -l || true
+        fi
         sudo tail -n 120 "$test_dir"/*.log || true
     fi
     while read -r job; do
@@ -105,6 +107,18 @@ EOF
         sleep 1
     done
     sacctmgr -i add cluster shape-pack-smoke
+fi
+
+slurmctld -f "$SLURM_CONF"
+if [[ ${2:-} == --qos ]]; then
+    # slurmctld registers the configured GPU TRES with slurmdbd.
+    gpu_tres=
+    for _ in {1..20}; do
+        gpu_tres=$(sacctmgr -nP show tres format=Type,Name)
+        if [[ $'\n'$gpu_tres$'\n' == *$'\ngres|gpu\n'* ]]; then break; fi
+        sleep 1
+    done
+    [[ $'\n'$gpu_tres$'\n' == *$'\ngres|gpu\n'* ]]
     sacctmgr -i add account team_a,team_b
     sacctmgr -i add qos pack_spot PreemptMode=CANCEL
     sacctmgr -i add qos pack_normal_a GrpTRES=gres/gpu=24 Preempt=pack_spot
@@ -114,7 +128,6 @@ EOF
     team_defaults=(-A team_a --qos=pack_normal_a)
 fi
 
-slurmctld -f "$SLURM_CONF"
 for node in gpu01 gpu02 gpu03; do
     sudo "$prefix/sbin/slurmd" -D -N "$node" -f "$SLURM_CONF" \
         > "$test_dir/$node.console.log" 2>&1 &
@@ -154,6 +167,21 @@ expect_node() {
     return 1
 }
 
+expect_quota_wait() {
+    local job=$1 reason=
+    for _ in {1..20}; do
+        reason=$(squeue -h -j "$job" -o '%T %r')
+        if [[ $reason == 'PENDING QOSGrpGRES' ]]; then
+            printf 'Job %s: %s\n' "$job" "$reason"
+            return 0
+        fi
+        if [[ $reason == RUNNING* ]]; then break; fi
+        sleep 1
+    done
+    printf 'Expected job %s to wait for its QoS; got %s\n' "$job" "$reason" >&2
+    return 1
+}
+
 expect_node "$(submit --gres=gpu:4 -w gpu01)" gpu01
 expect_node "$(submit --gres=gpu:3 -w gpu02)" gpu02
 
@@ -189,14 +217,7 @@ expect_node "$wait_spot" gpu02
 # Team A has five normal GPUs in use, so the cap must hold even though a
 # four-GPU job could fit immediately on gpu02.
 over_quota=$(submit --gres=gpu:4)
-reason=
-for _ in {1..20}; do
-    reason=$(squeue -h -j "$over_quota" -o '%T %r')
-    if [[ $reason == 'PENDING QOSGrpGRES' ]]; then break; fi
-    sleep 1
-done
-[[ $reason == 'PENDING QOSGrpGRES' ]]
-printf 'Job %s: %s\n' "$over_quota" "$reason"
+expect_quota_wait "$over_quota"
 scancel "$over_quota"
 
 # Team B's own Spot usage does not consume its normal QoS cap. Slurm can
