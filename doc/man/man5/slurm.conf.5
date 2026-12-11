@@ -4173,9 +4173,9 @@ scheduler parameter, accounting enforcement for limits and QoS, and accounting
 for \fBgres/gpu\fR. Associate each team account's normal jobs with its
 dedicated \fIaccount\fR\fB_normal\fR Job QoS and finite GPU GrpTRES limit.
 The scheduler orders accounts by current normal GPU usage relative to their
-limits, with older jobs breaking ties. Other jobs in the pool, including Spot,
-are considered after normal jobs. Native resource and accounting checks still
-apply. The option is disabled by default.
+limits, with older jobs breaking ties. GPU jobs with other QoS in the pool,
+including Spot, are considered after managed normal GPU jobs. Native resource
+and accounting checks still apply. The option is disabled by default.
 .IP
 
 .TP

@@ -1225,10 +1225,18 @@ typedef struct {
 static struct {
 	uint32_t job_id;
 	int node;
+	char *node_name;
 	time_t expires;
 	uint32_t expired_job;
 	time_t retry_after;
 } gpu_account_node = { .node = -1 };
+
+static void _gpu_account_unprotect_node(void)
+{
+	gpu_account_node.job_id = 0;
+	gpu_account_node.node = -1;
+	xfree(gpu_account_node.node_name);
+}
 
 static void _gpu_account_free(void *x)
 {
@@ -1303,6 +1311,7 @@ static bool _gpu_account_can_protect(job_record_t *job, uint64_t count)
 	    details->min_nodes != 1 || details->max_nodes > 1 ||
 	    details->job_size_bitmap || details->features || details->prefer ||
 	    details->whole_node || details->contiguous || job->licenses ||
+	    job->qos_list ||
 	    (job->deadline && job->deadline != NO_VAL) ||
 	    job->het_job_id || job->array_recs ||
 	    job->array_task_id != NO_VAL ||
@@ -1420,10 +1429,10 @@ static void _gpu_account_prepare(gpu_account_cycle_t *cycle, list_t *queue)
 		uint64_t limit;
 
 		if (!_gpu_account_in_pool(cycle, rec->part_ptr) ||
-		    rec->resv_ptr || job->resv_name || job->resv_list)
+		    rec->resv_ptr || job->resv_name || job->resv_list ||
+		    !job->details || !_gpu_account_request(cycle, job))
 			continue;
-		if (!job->details || !_gpu_account_request(cycle, job) ||
-		    !_gpu_account_normal(job, qos) ||
+		if (!_gpu_account_normal(job, qos) ||
 		    !qos->grp_tres_ctld || !qos->usage ||
 		    !qos->usage->grp_used_tres ||
 		    !(limit = qos->grp_tres_ctld[cycle->gpu_pos]) ||
@@ -1462,16 +1471,16 @@ static void _gpu_account_prepare(gpu_account_cycle_t *cycle, list_t *queue)
 	if (!keep_node || gpu_account_node.node < 0 ||
 	    gpu_account_node.node >= node_record_count ||
 	    !bit_test(cycle->pool->node_bitmap, gpu_account_node.node) ||
-	    !bit_test(avail_node_bitmap, gpu_account_node.node)) {
-		gpu_account_node.job_id = 0;
-		gpu_account_node.node = -1;
-	}
+	    !bit_test(avail_node_bitmap, gpu_account_node.node) ||
+	    !node_record_table_ptr[gpu_account_node.node] ||
+	    xstrcmp(node_record_table_ptr[gpu_account_node.node]->name,
+		    gpu_account_node.node_name))
+		_gpu_account_unprotect_node();
 	return;
 
 disable:
 	cycle->pool = NULL;
-	gpu_account_node.job_id = 0;
-	gpu_account_node.node = -1;
+	_gpu_account_unprotect_node();
 	gpu_account_node.expired_job = 0;
 }
 
@@ -1570,6 +1579,8 @@ static void _gpu_account_protect_node(gpu_account_cycle_t *cycle,
 	if (best_node >= 0) {
 		gpu_account_node.job_id = job->job_id;
 		gpu_account_node.node = best_node;
+		gpu_account_node.node_name =
+			xstrdup(node_record_table_ptr[best_node]->name);
 		gpu_account_node.expires = cycle->now +
 			MAX(300, cycle->protect_age);
 		info("GPU account protection: %pJ on %s", job,
@@ -1976,6 +1987,7 @@ static int _schedule(bool full_queue)
 			_gpu_account_in_pool(&gpu_cycle, part_ptr) &&
 			!job_ptr->resv_ptr && !job_ptr->resv_name &&
 			!job_ptr->resv_list && _gpu_account_request(&gpu_cycle, job_ptr);
+		gpu_masked = false;
 		xfree(job_queue_rec);
 
 		job_ptr->last_sched_eval = time(NULL);
@@ -2010,10 +2022,13 @@ next_task:
 			uint64_t count = _gpu_account_request(&gpu_cycle, job_ptr);
 			uint64_t reserve = (job_ptr->job_id == gpu_account->protected_job)
 				? 0 : gpu_account->protected_gpus;
+			bool fits = _gpu_account_room(gpu_account, count);
 
-			if (count && !_gpu_account_room(gpu_account, count + reserve)) {
-				job_ptr->state_reason = _gpu_account_room(gpu_account, count)
-					? WAIT_PRIORITY : WAIT_QOS_GRP_GRES;
+			if (count &&
+			    (!fits || reserve > gpu_account->limit -
+			     gpu_account->used - count)) {
+				job_ptr->state_reason = fits ? WAIT_PRIORITY :
+					WAIT_QOS_GRP_GRES;
 				xfree(job_ptr->state_desc);
 				last_job_update = now;
 				continue;
@@ -2279,7 +2294,11 @@ next_task:
 		if (gpu_masked) {
 			bit_set(avail_node_bitmap, gpu_account_node.node);
 			if (error_code == ESLURM_REQUESTED_NODE_CONFIG_UNAVAILABLE ||
-			    error_code == ESLURM_REQUESTED_PART_CONFIG_UNAVAILABLE) {
+			    error_code == ESLURM_REQUESTED_PART_CONFIG_UNAVAILABLE ||
+			    (error_code == ESLURM_NODE_NOT_AVAIL &&
+			     job_ptr->details->req_node_bitmap &&
+			     bit_test(job_ptr->details->req_node_bitmap,
+				      gpu_account_node.node))) {
 				error_code = ESLURM_NODES_BUSY;
 				job_ptr->state_reason = WAIT_RESOURCES;
 				xfree(job_ptr->state_desc);
@@ -2302,10 +2321,8 @@ next_task:
 				gpu_account->protected_job = 0;
 				gpu_account->protected_gpus = 0;
 			}
-			if (gpu_account_node.job_id == job_ptr->job_id) {
-				gpu_account_node.job_id = 0;
-				gpu_account_node.node = -1;
-			}
+			if (gpu_account_node.job_id == job_ptr->job_id)
+				_gpu_account_unprotect_node();
 			/*
 			 * If the following fails because of network
 			 * connectivity, the origin cluster should ask
