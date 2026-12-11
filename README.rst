@@ -14,6 +14,19 @@ monitoring work (normally a parallel job) on the set of allocated
 nodes. Finally, it arbitrates conflicting requests for resources by
 managing a queue of pending work.
 
+GPU SHAPE PLACEMENT ON SLURM 24.11.7
+-----------------------------------
+
+This fork branch prototypes compact placement for one- and four-GPU jobs
+on a shared pool of eight-GPU nodes. It preserves openings for larger jobs
+and, with native QoS preemption, keeps nodes fully reclaimable for eligible
+normal jobs. The design starts from a shared FIFO queue and adds team quotas
+and opt-in Spot in stages.
+
+* `调度设计与策略决策 <doc/gpu-shape-pack/design.md>`_
+* `共享池配置、团队额度与 Spot 上线 <doc/gpu-shape-pack/operations.md>`_
+* `测试结果与生产验收 <doc/gpu-shape-pack/validation.md>`_
+
 NOTES FOR GITHUB DEVELOPERS
 ---------------------------
 
