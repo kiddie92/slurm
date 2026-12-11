@@ -12,13 +12,14 @@ fi
 test_dir=$(mktemp -d)
 export SLURM_CONF="$test_dir/slurm.conf"
 touch "$test_dir/jobs"
+slurmd_wrappers=()
 
 cleanup() {
     local status=$?
     if (( status != 0 )); then
         scontrol show nodes || true
         squeue -l || true
-        tail -n 180 "$test_dir"/*.log || true
+        sudo tail -n 120 "$test_dir"/*.log || true
     fi
     while read -r job; do
         scancel "$job" >/dev/null 2>&1 || true
@@ -28,12 +29,16 @@ cleanup() {
             sudo kill "$(<"$pidfile")" 2>/dev/null || true
         fi
     done
+    for pid in "${slurmd_wrappers[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
 }
 trap cleanup EXIT
 
 mkdir "$test_dir/state"
 for i in {0..7}; do touch "$test_dir/fake-gpu$i"; done
 printf 'Name=gpu File=%s/fake-gpu[0-7]\n' "$test_dir" > "$test_dir/gres.conf"
+printf 'CgroupPlugin=disabled\n' > "$test_dir/cgroup.conf"
 
 cat > "$SLURM_CONF" <<EOF
 ClusterName=shape-pack-smoke
@@ -43,6 +48,7 @@ SlurmUser=$(id -un)
 SlurmctldPidFile=$test_dir/slurmctld.pid
 SlurmctldLogFile=$test_dir/slurmctld.log
 StateSaveLocation=$test_dir/state
+MailProg=/bin/true
 SlurmdPidFile=$test_dir/slurmd-%n.pid
 SlurmdLogFile=$test_dir/slurmd-%n.log
 SlurmdSpoolDir=$test_dir/spool-%n
@@ -68,11 +74,14 @@ EOF
 
 slurmctld -f "$SLURM_CONF"
 for node in gpu01 gpu02 gpu03; do
-    sudo "$prefix/sbin/slurmd" -N "$node" -f "$SLURM_CONF"
+    sudo "$prefix/sbin/slurmd" -D -N "$node" -f "$SLURM_CONF" \
+        > "$test_dir/$node.console.log" 2>&1 &
+    slurmd_wrappers+=("$!")
 done
 
 for _ in {1..60}; do
     if [[ $(sinfo -N -h -o '%T' | sort -u) == idle ]]; then break; fi
+    for pid in "${slurmd_wrappers[@]}"; do kill -0 "$pid"; done
     sleep 1
 done
 [[ $(sinfo -N -h -o '%T' | sort -u) == idle ]]
