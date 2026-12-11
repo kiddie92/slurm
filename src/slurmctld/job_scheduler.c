@@ -1203,9 +1203,387 @@ static int _get_nodes_in_reservations(void *x, void *arg)
 	return SLURM_SUCCESS;
 }
 
+typedef struct {
+	slurmdb_qos_rec_t *qos;
+	list_t *jobs;
+	uint64_t limit;
+	uint64_t used;
+	uint32_t protected_job;
+	uint64_t protected_gpus;
+} gpu_account_t;
+
+typedef struct {
+	part_record_t *pool;
+	list_t *accounts;
+	list_t *other_pool_jobs;
+	int gpu_pos;
+	unsigned int protect_age;
+	time_t now;
+} gpu_account_cycle_t;
+
+/* Only the main scheduler uses this, while holding its job and node locks. */
+static struct {
+	uint32_t job_id;
+	int node;
+	time_t expires;
+	uint32_t expired_job;
+	time_t retry_after;
+} gpu_account_node = { .node = -1 };
+
+static void _gpu_account_free(void *x)
+{
+	gpu_account_t *account = x;
+
+	FREE_NULL_LIST(account->jobs);
+	xfree(account);
+}
+
+static int _gpu_account_find(void *x, void *arg)
+{
+	gpu_account_t *account = x;
+
+	return account->qos == arg;
+}
+
+static bool _gpu_account_normal(job_record_t *job, slurmdb_qos_rec_t *qos)
+{
+	size_t len;
+
+	if (!job->account || !qos || !qos->name)
+		return false;
+	len = strlen(job->account);
+	return !xstrncmp(qos->name, job->account, len) &&
+		!xstrcmp(qos->name + len, "_normal");
+}
+
+static uint64_t _gpu_account_request(gpu_account_cycle_t *cycle,
+				     job_record_t *job)
+{
+	uint64_t count;
+
+	if (!cycle->accounts || !job->tres_req_cnt)
+		return 0;
+	count = job->tres_req_cnt[cycle->gpu_pos];
+	return (count < NO_CONSUME_VAL64) ? count : 0;
+}
+
+static time_t _gpu_account_ready(job_record_t *job)
+{
+	return MAX(job->details->begin_time, job->details->submit_time);
+}
+
+static int _gpu_account_job_order(void *x, void *y)
+{
+	job_queue_rec_t *a = *(job_queue_rec_t **) x;
+	job_queue_rec_t *b = *(job_queue_rec_t **) y;
+	time_t ready_a = _gpu_account_ready(a->job_ptr);
+	time_t ready_b = _gpu_account_ready(b->job_ptr);
+
+	if (ready_a != ready_b)
+		return (ready_a < ready_b) ? -1 : 1;
+	if (a->job_id != b->job_id)
+		return (a->job_id < b->job_id) ? -1 : 1;
+	return sort_job_queue2(x, y);
+}
+
+static bool _gpu_account_in_pool(gpu_account_cycle_t *cycle,
+				part_record_t *part)
+{
+	return cycle->pool && part && part->node_bitmap &&
+		bit_super_set(part->node_bitmap, cycle->pool->node_bitmap);
+}
+
+static bool _gpu_account_can_protect(job_record_t *job, uint64_t count)
+{
+	job_details_t *details = job->details;
+	gres_state_t *state;
+	gres_job_state_t *gpu;
+
+	if ((count != 4 && count != 8) || !job->batch_flag ||
+	    details->min_nodes != 1 || details->max_nodes > 1 ||
+	    details->job_size_bitmap || details->features || details->prefer ||
+	    details->whole_node || details->contiguous || job->licenses ||
+	    (job->deadline && job->deadline != NO_VAL) ||
+	    job->het_job_id || job->array_recs ||
+	    job->array_task_id != NO_VAL ||
+	    (job->bit_flags & (GRES_ENFORCE_BIND | SPREAD_JOB)) ||
+	    !job->gres_list_req || list_count(job->gres_list_req) != 1)
+		return false;
+	state = list_peek(job->gres_list_req);
+	if (state->plugin_id != gres_get_gpu_plugin_id())
+		return false;
+	gpu = state->gres_data;
+	return !gpu->gres_per_task && !gpu->gres_per_socket;
+}
+
+static int _gpu_account_job_id(void *x, void *arg)
+{
+	job_queue_rec_t *rec = x;
+
+	return rec->job_id == *(uint32_t *) arg;
+}
+
+static bool _gpu_account_room(gpu_account_t *account, uint64_t requested)
+{
+	return (account->used <= account->limit) &&
+		(requested <= account->limit - account->used);
+}
+
+static void _gpu_account_pick_protection(gpu_account_cycle_t *cycle,
+					gpu_account_t *account)
+{
+	list_itr_t *iter = list_iterator_create(account->jobs);
+	job_queue_rec_t *rec;
+
+	while ((rec = list_next(iter))) {
+		job_record_t *job = rec->job_ptr;
+		uint64_t count = _gpu_account_request(cycle, job);
+
+		if (difftime(cycle->now, _gpu_account_ready(job)) <
+		    cycle->protect_age)
+			break;
+		if (count > account->limit ||
+		    !_gpu_account_can_protect(job, count))
+			continue;
+		account->protected_job = job->job_id;
+		account->protected_gpus = count;
+		break;
+	}
+	list_iterator_destroy(iter);
+
+	/* Retain native partition alternatives for the same protected job. */
+	if (account->protected_job) {
+		list_t *first = list_create(xfree_ptr);
+
+		list_transfer_match(first, account->jobs, _gpu_account_job_id,
+				    &account->protected_job);
+		list_transfer(first, account->jobs);
+		FREE_NULL_LIST(account->jobs);
+		account->jobs = first;
+	}
+}
+
+static void _gpu_account_prepare(gpu_account_cycle_t *cycle, list_t *queue)
+{
+	static const char pool_key[] = "gpu_account_fair=";
+	static const char age_key[] = "gpu_account_protect_age=";
+	slurmdb_tres_rec_t gpu = { .type = "gres", .name = "gpu" };
+	assoc_mgr_lock_t locks = { .qos = READ_LOCK, .tres = READ_LOCK };
+	char *params, *token, *saveptr;
+	bool defer = false, keep_node = false;
+	list_itr_t *iter;
+	job_queue_rec_t *rec;
+	gpu_account_t *account;
+
+	if (!xstrstr(slurm_conf.sched_params, pool_key) ||
+	    xstrcasestr(slurm_conf.sched_params, "defer_batch") ||
+	    xstrcasecmp(slurm_conf.schedtype, "sched/builtin") ||
+	    xstrcasecmp(slurm_conf.select_type, "select/cons_tres") ||
+	    !(accounting_enforce & ACCOUNTING_ENFORCE_LIMITS) ||
+	    !(accounting_enforce & ACCOUNTING_ENFORCE_QOS))
+		goto disable;
+
+	cycle->protect_age = 300;
+	params = xstrdup(slurm_conf.sched_params);
+	for (token = strtok_r(params, ",", &saveptr); token;
+	     token = strtok_r(NULL, ",", &saveptr)) {
+		if (!xstrcmp(token, "defer"))
+			defer = true;
+		else if (!xstrncmp(token, pool_key, sizeof(pool_key) - 1))
+			cycle->pool = find_part_record(token + sizeof(pool_key) - 1);
+		else if (!xstrncmp(token, age_key, sizeof(age_key) - 1)) {
+			char *end;
+			const char *value = token + sizeof(age_key) - 1;
+			unsigned long age = strtoul(value, &end, 10);
+
+			if (end != value && !*end && age > 0 && age <= 86400)
+				cycle->protect_age = age;
+		}
+	}
+	xfree(params);
+	/* defer makes all real allocations pass through this scheduler. */
+	if (!defer || !cycle->pool || !cycle->pool->node_bitmap)
+		goto disable;
+
+	assoc_mgr_lock(&locks);
+	cycle->gpu_pos = assoc_mgr_find_tres_pos(&gpu, true);
+	if (cycle->gpu_pos < 0) {
+		assoc_mgr_unlock(&locks);
+		goto disable;
+	}
+	cycle->accounts = list_create(_gpu_account_free);
+	cycle->other_pool_jobs = list_create(xfree_ptr);
+	iter = list_iterator_create(queue);
+	while ((rec = list_next(iter))) {
+		job_record_t *job = rec->job_ptr;
+		slurmdb_qos_rec_t *qos = rec->qos_ptr;
+		uint64_t limit;
+
+		if (!_gpu_account_in_pool(cycle, rec->part_ptr) ||
+		    rec->resv_ptr || job->resv_name || job->resv_list)
+			continue;
+		if (!job->details || !_gpu_account_request(cycle, job) ||
+		    !_gpu_account_normal(job, qos) ||
+		    !qos->grp_tres_ctld || !qos->usage ||
+		    !qos->usage->grp_used_tres ||
+		    !(limit = qos->grp_tres_ctld[cycle->gpu_pos]) ||
+		    limit >= NO_CONSUME_VAL64) {
+			list_append(cycle->other_pool_jobs, list_remove(iter));
+			continue;
+		}
+		account = list_find_first(cycle->accounts, _gpu_account_find, qos);
+		if (!account) {
+			account = xmalloc(sizeof(*account));
+			account->qos = qos;
+			account->limit = limit;
+			account->used = qos->usage->grp_used_tres[cycle->gpu_pos];
+			account->jobs = list_create(xfree_ptr);
+			list_append(cycle->accounts, account);
+		}
+		list_append(account->jobs, list_remove(iter));
+	}
+	list_iterator_destroy(iter);
+	assoc_mgr_unlock(&locks);
+
+	iter = list_iterator_create(cycle->accounts);
+	while ((account = list_next(iter))) {
+		list_sort(account->jobs, _gpu_account_job_order);
+		_gpu_account_pick_protection(cycle, account);
+		if (account->protected_job == gpu_account_node.job_id &&
+		    _gpu_account_room(account, account->protected_gpus))
+			keep_node = true;
+	}
+	list_iterator_destroy(iter);
+	if (gpu_account_node.job_id && cycle->now >= gpu_account_node.expires) {
+		gpu_account_node.expired_job = gpu_account_node.job_id;
+		gpu_account_node.retry_after = cycle->now + cycle->protect_age;
+		keep_node = false;
+	}
+	if (!keep_node || gpu_account_node.node < 0 ||
+	    gpu_account_node.node >= node_record_count ||
+	    !bit_test(cycle->pool->node_bitmap, gpu_account_node.node) ||
+	    !bit_test(avail_node_bitmap, gpu_account_node.node)) {
+		gpu_account_node.job_id = 0;
+		gpu_account_node.node = -1;
+	}
+	return;
+
+disable:
+	cycle->pool = NULL;
+	gpu_account_node.job_id = 0;
+	gpu_account_node.node = -1;
+	gpu_account_node.expired_job = 0;
+}
+
+static job_queue_rec_t *_gpu_account_next(gpu_account_cycle_t *cycle,
+					 list_t *native_queue)
+{
+	job_queue_rec_t *rec, *best = NULL;
+	gpu_account_t *account, *best_account = NULL;
+	list_itr_t *iter;
+	double best_ratio = 0;
+	int best_rank = 0;
+
+	if ((rec = list_pop(native_queue)) || !cycle->accounts)
+		return rec;
+	iter = list_iterator_create(cycle->accounts);
+	while ((account = list_next(iter))) {
+		double ratio;
+		int rank;
+
+		rec = list_peek(account->jobs);
+		if (!rec)
+			continue;
+		rank = (rec->job_id == gpu_account_node.job_id) ? 2 :
+			(rec->job_id == account->protected_job &&
+			 _gpu_account_room(account, account->protected_gpus));
+		ratio = (double) account->used / account->limit;
+		if (!best || rank > best_rank ||
+		    (rank == best_rank &&
+		     (ratio < best_ratio ||
+		      (ratio == best_ratio &&
+		       _gpu_account_job_order(&rec, &best) < 0)))) {
+			best = rec;
+			best_account = account;
+			best_rank = rank;
+			best_ratio = ratio;
+		}
+	}
+	list_iterator_destroy(iter);
+	if (best_account)
+		return list_pop(best_account->jobs);
+	return list_pop(cycle->other_pool_jobs);
+}
+
+static void _gpu_account_protect_node(gpu_account_cycle_t *cycle,
+				     job_record_t *job)
+{
+	gres_state_t *request = list_peek(job->gres_list_req);
+	gres_job_state_t *requested = request->gres_data;
+	uint32_t gpu_id = gres_get_gpu_plugin_id();
+	bitstr_t *nodes = bit_copy(job->part_ptr->node_bitmap);
+	node_record_t *node;
+	int best_node = -1;
+	uint64_t best_alloc = 9;
+
+	if (gpu_account_node.job_id ||
+	    (job->job_id == gpu_account_node.expired_job &&
+	     cycle->now < gpu_account_node.retry_after))
+		goto done;
+	bit_and(nodes, avail_node_bitmap);
+	if (job->details->req_node_bitmap)
+		bit_and(nodes, job->details->req_node_bitmap);
+	if (job->details->exc_node_bitmap)
+		bit_and_not(nodes, job->details->exc_node_bitmap);
+	if (resv_list) {
+		bitstr_t *reserved = bit_alloc(bit_size(nodes));
+
+		list_for_each(resv_list, _get_nodes_in_reservations, reserved);
+		bit_and_not(nodes, reserved);
+		FREE_NULL_BITMAP(reserved);
+	}
+	if (job_req_node_filter(job, nodes, true) != SLURM_SUCCESS)
+		goto done;
+
+	for (int i = 0; (node = next_node_bitmap(nodes, &i)); i++) {
+		gres_state_t *state;
+		gres_node_state_t *gpu;
+
+		if (node->cpus_efctv < job->details->min_cpus ||
+		    IS_NODE_POWERED_DOWN(node) || !node->gres_list ||
+		    node->gpu_spec_bitmap)
+			continue;
+		state = list_find_first(node->gres_list, gres_find_id, &gpu_id);
+		if (!state)
+			continue;
+		gpu = state->gres_data;
+		if (gpu->gres_cnt_avail != 8 || gpu->no_consume || gpu->alt_gres ||
+		    gpu->type_cnt > 1 ||
+		    (requested->type_id &&
+		     (!gpu->type_cnt || gpu->type_id[0] != requested->type_id)))
+			continue;
+		if (gpu->gres_cnt_alloc < best_alloc) {
+			best_node = i;
+			best_alloc = gpu->gres_cnt_alloc;
+		}
+	}
+	if (best_node >= 0) {
+		gpu_account_node.job_id = job->job_id;
+		gpu_account_node.node = best_node;
+		gpu_account_node.expires = cycle->now +
+			MAX(300, cycle->protect_age);
+		info("GPU account protection: %pJ on %s", job,
+		     node_record_table_ptr[best_node]->name);
+	}
+done:
+	FREE_NULL_BITMAP(nodes);
+}
+
 static int _schedule(bool full_queue)
 {
 	list_t *job_queue = NULL;
+	gpu_account_cycle_t gpu_cycle = { 0 };
+	gpu_account_t *gpu_account;
 	int job_cnt = 0;
 	int error_code, i, time_limit, pend_time;
 	uint32_t job_depth = 0, array_task_id;
@@ -1236,6 +1614,7 @@ static int _schedule(bool full_queue)
 	bool reject_array_use_prefer = false;
 	bool use_prefer;
 	bool fail_by_part, wait_on_resv, fail_by_part_non_reserve;
+	bool gpu_managed, gpu_masked;
 	uint32_t deadline_time_limit, save_time_limit = 0;
 	uint32_t prio_reserve;
 	DEF_TIMERS;
@@ -1528,6 +1907,8 @@ static int _schedule(bool full_queue)
 	job_queue = build_job_queue(false, false);
 	slurmctld_diag_stats.schedule_queue_len = list_count(job_queue);
 	sort_job_queue(job_queue);
+	gpu_cycle.now = now;
+	_gpu_account_prepare(&gpu_cycle, job_queue);
 
 	job_ptr = NULL;
 	wait_on_resv = false;
@@ -1538,7 +1919,7 @@ static int _schedule(bool full_queue)
 			fill_array_reasons(job_ptr, reject_array_job);
 		}
 
-		job_queue_rec = list_pop(job_queue);
+		job_queue_rec = _gpu_account_next(&gpu_cycle, job_queue);
 		if (!job_queue_rec) {
 			_set_schedule_exit(SCHEDULE_EXIT_END);
 			break;
@@ -1585,6 +1966,16 @@ static int _schedule(bool full_queue)
 		job_ptr->part_ptr = part_ptr;
 		job_ptr->priority = job_queue_rec->priority;
 
+		gpu_account = NULL;
+		if (gpu_cycle.accounts &&
+		    _gpu_account_normal(job_ptr, job_ptr->qos_ptr))
+			gpu_account = list_find_first(gpu_cycle.accounts,
+						      _gpu_account_find,
+						      job_ptr->qos_ptr);
+		gpu_managed = gpu_account &&
+			_gpu_account_in_pool(&gpu_cycle, part_ptr) &&
+			!job_ptr->resv_ptr && !job_ptr->resv_name &&
+			!job_ptr->resv_list && _gpu_account_request(&gpu_cycle, job_ptr);
 		xfree(job_queue_rec);
 
 		job_ptr->last_sched_eval = time(NULL);
@@ -1613,6 +2004,20 @@ next_task:
 			sched_debug("sched_max_job_start reached, breaking out");
 			_set_schedule_exit(SCHEDULE_EXIT_MAX_JOB_START);
 			break;
+		}
+
+		if (gpu_account) {
+			uint64_t count = _gpu_account_request(&gpu_cycle, job_ptr);
+			uint64_t reserve = (job_ptr->job_id == gpu_account->protected_job)
+				? 0 : gpu_account->protected_gpus;
+
+			if (count && !_gpu_account_room(gpu_account, count + reserve)) {
+				job_ptr->state_reason = _gpu_account_room(gpu_account, count)
+					? WAIT_PRIORITY : WAIT_QOS_GRP_GRES;
+				xfree(job_ptr->state_desc);
+				last_job_update = now;
+				continue;
+			}
 		}
 
 		if ((job_ptr->array_task_id != NO_VAL) || job_ptr->array_recs) {
@@ -1861,11 +2266,46 @@ next_task:
 		}
 
 		job_node_select.job_ptr = job_ptr;
+		gpu_masked = gpu_account_node.node >= 0 &&
+			job_ptr->job_id != gpu_account_node.job_id &&
+			!job_ptr->resv_ptr &&
+			bit_test(part_ptr->node_bitmap, gpu_account_node.node) &&
+			bit_test(avail_node_bitmap, gpu_account_node.node);
+		if (gpu_masked)
+			bit_clear(avail_node_bitmap, gpu_account_node.node);
 		error_code = select_nodes(&job_node_select,
 					  false, false,
 					  SLURMDB_JOB_FLAG_SCHED);
+		if (gpu_masked) {
+			bit_set(avail_node_bitmap, gpu_account_node.node);
+			if (error_code == ESLURM_REQUESTED_NODE_CONFIG_UNAVAILABLE ||
+			    error_code == ESLURM_REQUESTED_PART_CONFIG_UNAVAILABLE) {
+				error_code = ESLURM_NODES_BUSY;
+				job_ptr->state_reason = WAIT_RESOURCES;
+				xfree(job_ptr->state_desc);
+			}
+		}
+		if (error_code == ESLURM_NODES_BUSY && gpu_managed &&
+		    gpu_account->protected_job == job_ptr->job_id)
+			_gpu_account_protect_node(&gpu_cycle, job_ptr);
 
 		if (error_code == SLURM_SUCCESS) {
+			if (gpu_account && job_ptr->tres_alloc_cnt) {
+				uint64_t allocated =
+					job_ptr->tres_alloc_cnt[gpu_cycle.gpu_pos];
+
+				if (allocated < NO_CONSUME_VAL64)
+					gpu_account->used += allocated;
+			}
+			if (gpu_account &&
+			    gpu_account->protected_job == job_ptr->job_id) {
+				gpu_account->protected_job = 0;
+				gpu_account->protected_gpus = 0;
+			}
+			if (gpu_account_node.job_id == job_ptr->job_id) {
+				gpu_account_node.job_id = 0;
+				gpu_account_node.node = -1;
+			}
 			/*
 			 * If the following fails because of network
 			 * connectivity, the origin cluster should ask
@@ -1910,7 +2350,9 @@ skip_start:
 				     job_state_reason_string(
 					     job_ptr->state_reason),
 				     job_ptr->priority, job_ptr->partition);
-			fail_by_part = true;
+			fail_by_part = !gpu_managed &&
+				!(gpu_masked && _gpu_account_in_pool(&gpu_cycle,
+								    part_ptr));
 		} else if (error_code == ESLURM_LICENSES_UNAVAILABLE) {
 			sched_debug3("%pJ. State=%s. Reason=%s. Priority=%u.",
 				     job_ptr,
@@ -2042,7 +2484,7 @@ skip_start:
 			sched_debug3("%pJ delayed for accounting policy",
 				     job_ptr);
 			/* potentially starve this job */
-			if (assoc_limit_stop)
+			if (assoc_limit_stop && !gpu_managed)
 				fail_by_part = true;
 		} else if (error_code == ESLURM_MAX_POWERED_NODES) {
 			sched_debug2("%pJ cannot start: %s",
@@ -2201,6 +2643,8 @@ fail_this_part:	if (fail_by_part) {
 	FREE_NULL_BITMAP(avail_node_bitmap);
 	avail_node_bitmap = save_avail_node_bitmap;
 	FREE_NULL_LIST(job_queue);
+	FREE_NULL_LIST(gpu_cycle.accounts);
+	FREE_NULL_LIST(gpu_cycle.other_pool_jobs);
 
 	slurm_mutex_lock(&slurmctld_config.thread_count_lock);
 	if ((slurmctld_config.server_thread_count >= 150) &&

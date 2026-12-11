@@ -74,6 +74,7 @@ NodeName=gpu01 NodeAddr=127.0.0.1 Port=26621
 NodeName=gpu02 NodeAddr=127.0.0.1 Port=26622
 NodeName=gpu03 NodeAddr=127.0.0.1 Port=26623
 PartitionName=gpu Nodes=gpu[01-03] Default=YES State=UP
+PartitionName=overlap Nodes=gpu[01-03] State=UP
 EOF
 
 if [[ ${2:-} == --qos ]]; then
@@ -121,11 +122,11 @@ if [[ ${2:-} == --qos ]]; then
     [[ $'\n'$gpu_tres$'\n' == *$'\ngres|gpu\n'* ]]
     sacctmgr -i add account team_a,team_b
     sacctmgr -i add qos pack_spot PreemptMode=CANCEL
-    sacctmgr -i add qos pack_normal_a GrpTRES=gres/gpu=24 Preempt=pack_spot
-    sacctmgr -i add qos pack_normal_b GrpTRES=gres/gpu=8 Preempt=pack_spot
-    sacctmgr -i add user "$(id -un)" Account=team_a QOS=pack_normal_a DefaultQOS=pack_normal_a
-    sacctmgr -i add user "$(id -un)" Account=team_b QOS=pack_normal_b,pack_spot DefaultQOS=pack_normal_b
-    team_defaults=(-A team_a --qos=pack_normal_a)
+    sacctmgr -i add qos team_a_normal GrpTRES=gres/gpu=24 Preempt=pack_spot
+    sacctmgr -i add qos team_b_normal GrpTRES=gres/gpu=8 Preempt=pack_spot
+    sacctmgr -i add user "$(id -un)" Account=team_a QOS=team_a_normal DefaultQOS=team_a_normal
+    sacctmgr -i add user "$(id -un)" Account=team_b QOS=team_b_normal,pack_spot DefaultQOS=team_b_normal
+    team_defaults=(-A team_a --qos=team_a_normal)
 fi
 
 for node in gpu01 gpu02 gpu03; do
@@ -167,18 +168,18 @@ expect_node() {
     return 1
 }
 
-expect_quota_wait() {
-    local job=$1 reason=
+expect_wait() {
+    local job=$1 expected=$2 reason=
     for _ in {1..20}; do
         reason=$(squeue -h -j "$job" -o '%T %r')
-        if [[ $reason == 'PENDING QOSGrpGRES' ]]; then
+        if [[ $reason == "PENDING $expected" ]]; then
             printf 'Job %s: %s\n' "$job" "$reason"
             return 0
         fi
         if [[ $reason == RUNNING* ]]; then break; fi
         sleep 1
     done
-    printf 'Expected job %s to wait for its QoS; got %s\n' "$job" "$reason" >&2
+    printf 'Expected job %s to wait with %s; got %s\n' "$job" "$expected" "$reason" >&2
     return 1
 }
 
@@ -201,7 +202,7 @@ for _ in {1..30}; do
 done
 [[ $(sinfo -N -h -o '%T' | sort -u) == idle ]]
 
-sacctmgr -i modify qos where name=pack_normal_a set GrpTRES=gres/gpu=8
+sacctmgr -i modify qos where name=team_a_normal set GrpTRES=gres/gpu=8
 scontrol update NodeName=gpu03 State=DRAIN Reason=shape-pack-test
 ordinary=$(submit --gres=gpu:4 -w gpu01)
 wait_spot=$(submit -A team_b --qos=pack_spot --gres=gpu:3 -w gpu02)
@@ -217,13 +218,85 @@ expect_node "$wait_spot" gpu02
 # Team A has five normal GPUs in use, so the cap must hold even though a
 # four-GPU job could fit immediately on gpu02.
 over_quota=$(submit --gres=gpu:4)
-expect_quota_wait "$over_quota"
+expect_wait "$over_quota" QOSGrpGRES
 scancel "$over_quota"
 
 # Team B's own Spot usage does not consume its normal QoS cap. Slurm can
 # reclaim that job once it has confirmed the full eight-GPU allocation fits.
-whole=$(submit -A team_b --qos=pack_normal_b --gpus=8)
+whole=$(submit -A team_b --qos=team_b_normal --gpus=8)
 expect_node "$whole" gpu02
 [[ -z $(squeue -h -j "$wait_spot" -o '%T') ]]
 expect_node "$ordinary" gpu01
 expect_node "$small" gpu01
+
+clear_jobs() {
+    scancel --user "$(id -un)"
+    for _ in {1..30}; do
+        if [[ -z $(squeue -h) ]]; then break; fi
+        sleep 1
+    done
+    [[ -z $(squeue -h) ]]
+}
+
+submit_b() {
+    submit -A team_b --qos=team_b_normal "$@"
+}
+
+clear_jobs
+sed -i 's/^SchedulerParameters=.*/SchedulerParameters=gpu_shape_pack,defer,gpu_account_fair=gpu,gpu_account_protect_age=3,sched_interval=2/' "$SLURM_CONF"
+scontrol reconfigure
+
+# Same shared pool, with B using an overlapping partition. B has no allocated
+# normal GPUs and must take the first opening even though A submitted first.
+busy_a=$(submit --gres=gpu:4 -c4 -w gpu01)
+busy_b=$(submit --gres=gpu:1 -c4 -w gpu02)
+expect_node "$busy_a" gpu01
+expect_node "$busy_b" gpu02
+older=$(submit --gres=gpu:1 -c4 -w gpu02)
+expect_wait "$older" Resources
+younger=$(submit_b --partition=overlap --gres=gpu:1 -c4 -w gpu02)
+expect_wait "$younger" Resources
+scancel "$busy_b"
+expect_node "$younger" gpu02
+expect_wait "$older" Resources
+
+# An eight-GPU request must be allowed to accumulate its account's whole
+# quota. A newer single-GPU request could otherwise keep using the last card.
+clear_jobs
+scontrol update NodeName=gpu03 State=RESUME
+used_a=$(submit --gres=gpu:4 -w gpu01)
+used_b=$(submit --gres=gpu:3 -w gpu02)
+expect_node "$used_a" gpu01
+expect_node "$used_b" gpu02
+quota_head=$(submit --gres=gpu:8)
+expect_wait "$quota_head" QOSGrpGRES
+sleep 4
+quota_tail=$(submit --partition=overlap --gres=gpu:1 -w gpu03)
+expect_wait "$quota_tail" Priority
+expect_node "$(submit_b --gres=gpu:1 -w gpu03)" gpu03
+scancel "$used_a" "$used_b"
+expect_node "$quota_head" 'gpu0[12]'
+expect_wait "$quota_tail" QOSGrpGRES
+
+# A's ready eight-GPU request ages while neither node can run it. The scheduler
+# protects gpu01, with one occupied GPU, leaving gpu02 open to B.
+clear_jobs
+scontrol update NodeName=gpu03 State=DRAIN Reason=account-fair-test
+anchor=$(submit_b --gres=gpu:1 -w gpu01)
+expect_node "$anchor" gpu01
+expect_node "$(submit_b --gres=gpu:2 -w gpu02)" gpu02
+node_head=$(submit --gres=gpu:8)
+expect_wait "$node_head" Resources
+for _ in {1..30}; do
+    if grep -Fq "GPU account protection: JobId=$node_head on gpu01" "$test_dir/slurmctld.log"; then break; fi
+    sleep 1
+done
+grep -Fq "GPU account protection: JobId=$node_head on gpu01" "$test_dir/slurmctld.log"
+conflict=$(submit_b --partition=overlap --gres=gpu:1 -w gpu01)
+expect_wait "$conflict" Resources
+expect_node "$(submit_b --partition=overlap --gres=gpu:1 -w gpu02)" gpu02
+scancel "$anchor"
+expect_node "$node_head" gpu01
+expect_wait "$conflict" Resources
+scancel "$node_head"
+expect_node "$conflict" gpu01

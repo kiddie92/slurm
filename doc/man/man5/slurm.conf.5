@@ -4165,6 +4165,30 @@ pool of interchangeable physical GPUs. The score does not model NVLink groups.
 .IP
 
 .TP
+\fBgpu_account_fair\fR=\fIpartition\fR
+Experimental account scheduling for the GPU nodes of the named partition.
+Partitions whose node sets are contained in the pool also participate.
+Requires \fBsched/builtin\fR, \fBselect/cons_tres\fR, the \fBdefer\fR
+scheduler parameter, accounting enforcement for limits and QoS, and accounting
+for \fBgres/gpu\fR. Associate each team account's normal jobs with its
+dedicated \fIaccount\fR\fB_normal\fR Job QoS and finite GPU GrpTRES limit.
+The scheduler orders accounts by current normal GPU usage relative to their
+limits, with older jobs breaking ties. Other jobs in the pool, including Spot,
+are considered after normal jobs. Native resource and accounting checks still
+apply. The option is disabled by default.
+.IP
+
+.TP
+\fBgpu_account_protect_age\fR=\fIseconds\fR
+With \fBgpu_account_fair\fR, the ready age after which an eligible single-node
+four- or eight-GPU normal batch job may reserve room in its account's GPU
+quota. Once it fits its quota, a failed immediate placement can protect one
+compatible eight-GPU node for the pool. Other jobs may use the rest of the pool.
+A node lease expires after the longer of this age and 300 seconds, followed by
+a retry interval of this age for the same job. Default: 300 seconds.
+.IP
+
+.TP
 \fBdefer\fR
 Setting this option will avoid attempting to schedule each job
 individually at job submit time, but defer it until a later time when

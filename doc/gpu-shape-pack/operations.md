@@ -76,6 +76,17 @@ Spot 应定期写可恢复的 checkpoint，使用持久共享存储，并在终�
 
 验证所有面向试点用户的 `sbatch`、`salloc`、交互任务及重排队路径如何执行准入约束。首版可限定为受控批任务，所有用户提交和服务提交都经服务端鉴权，绕过入口无法进入试点队列。对自动重排队、数组、依赖、挂起及作业修改明确顺序和故障责任后再开放。对严格 FIFO 试点可采用 `--no-requeue`，故障恢复通过新的入口提交获得新序号。原生优先级仍应测试，尤其是管理员修改与分区重叠情形。
 
+## 启用 account 公平调度试点
+
+沿用同一个提交队列。把 `gpu` 替换为现有同型 8 卡资源池的 partition 名称。节点集合包含在该池中的重叠 partition 同样参加。每个团队的普通类使用专属的 `<account>_normal` Job QoS 和有限 `GrpTRES=gres/gpu`。按现有 account 关联赋默认普通 QoS，授权的用户仍可显式提交 Spot。
+
+```ini
+SchedulerType=sched/builtin
+SchedulerParameters=gpu_shape_pack,defer,gpu_account_fair=gpu,gpu_account_protect_age=300
+```
+
+`defer` 将实际分配交由主调度循环，使提交路径也遵守保护。它影响整个集群的即时分配语义，尤其是使用 `--immediate` 的调用，试点需单独验证。`gpu_account_protect_age` 按秒计，依据作业就绪时间判断。首次启动后从队列和 QoS 状态重建保护。原型按当前占用率选 account，尝试失败后可以继续考虑其他候选；采用整机粒度的节点保护。等待目标按形状标定、按活跃历史用量打破平局和更细的节点预留尚待回放及实现。移除 `gpu_account_fair` 可停用 account 排序和保护。
+
 ## 回滚
 
 发现放置退化时，按测试过的配置发布流程移除试点的 `gpu_shape_pack`，新分配恢复默认评分。暂停动态控制器后将额度停在已确认的静态版本。回滚 Spot 时先阻止新 Spot 提交，再等待现存 Spot 结束或按已沟通的回收合同处理，再移除预占关系和借用权限。回滚准入前核对服务账本中未送达和已送达的作业，避免重复启动，并显式记录排队语义切换时间。
