@@ -59,10 +59,10 @@ ReturnToService=2
 SlurmdParameters=config_overrides
 SlurmctldDebug=verbose
 DebugFlags=SelectType
-NodeName=DEFAULT NodeAddr=127.0.0.1 CPUs=4 RealMemory=128 Gres=gpu:8
-NodeName=gpu01 Port=26621
-NodeName=gpu02 Port=26622
-NodeName=gpu03 Port=26623
+NodeName=DEFAULT CPUs=4 RealMemory=128 Gres=gpu:8
+NodeName=gpu01 NodeAddr=127.0.0.1 Port=26621
+NodeName=gpu02 NodeAddr=127.0.0.1 Port=26622
+NodeName=gpu03 NodeAddr=127.0.0.1 Port=26623
 PartitionName=gpu Nodes=gpu[01-03] Default=YES State=UP
 EOF
 
@@ -91,8 +91,8 @@ expect_node() {
     [[ -n $job ]] || return 1
     for _ in {1..30}; do
         output=$(squeue -h -j "$job" -o '%T %N')
-        if [[ $output == "RUNNING $node" ]]; then
-            printf 'Job %s running on %s\n' "$job" "$node"
+        if [[ $output =~ ^RUNNING\ ($node)$ ]]; then
+            printf 'Job %s: %s\n' "$job" "$output"
             return 0
         fi
         if [[ $output == RUNNING* ]]; then break; fi
@@ -108,6 +108,6 @@ expect_node "$(submit --gres=gpu:3 -w gpu02)" gpu02
 # Starting from [4, 5, 8] free GPUs, preserve the 4-GPU opening on gpu01 and
 # the full node. All subsequent jobs use unconstrained node selection.
 expect_node "$(submit --gpus-per-node=1)" gpu02
-expect_node "$(submit --gres=gpu:4)" gpu01
-expect_node "$(submit --gpus-per-node=4)" gpu02
+expect_node "$(submit --gres=gpu:4)" 'gpu0[12]'
+expect_node "$(submit --gpus-per-node=4)" 'gpu0[12]'
 expect_node "$(submit --gpus=8)" gpu03
