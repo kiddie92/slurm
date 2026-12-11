@@ -872,10 +872,9 @@ static uint8_t *_shape_pack_reclaimable_gpus(list_t *preemptees,
 
 			if (state->plugin_id != gpu_id || !gpu->gres_cnt_node_alloc)
 				continue;
-			for (int n = 0;
-			     offset < gpu->node_cnt &&
+			for (int n = 0; offset < gpu->node_cnt &&
 			     next_node_bitmap(job->job_resrcs->node_bitmap, &n);
-			     offset++) {
+			     n++, offset++) {
 				uint64_t count = gpu->gres_cnt_node_alloc[offset];
 
 				if (n < bit_size(candidate_nodes) &&
