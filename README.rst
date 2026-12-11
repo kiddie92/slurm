@@ -24,6 +24,7 @@ normal jobs. The design starts from a shared FIFO queue and adds team quotas
 and opt-in Spot in stages.
 
 * `调度设计与策略决策 <doc/gpu-shape-pack/design.md>`_
+* `目标策略：高利用率与团队排队时间 <doc/gpu-shape-pack/fair-scheduling.md>`_
 * `共享池配置、团队额度与 Spot 上线 <doc/gpu-shape-pack/operations.md>`_
 * `测试结果与生产验收 <doc/gpu-shape-pack/validation.md>`_
 
